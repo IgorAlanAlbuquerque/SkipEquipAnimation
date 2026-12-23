@@ -1,6 +1,6 @@
 {
-    "name": "convenient-slow-motion",
-    "version-string": "1.0.1",
+    "name": "skip-equip-animation",
+    "version-string": "1.0.9",
     "dependencies": [
         "directxtk",
         "fmt",

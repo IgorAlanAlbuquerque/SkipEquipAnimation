@@ -1,5 +1,4 @@
 #include "hook.h"
-#include "event.h"
 #include "util.h"
 
 using namespace std::literals;
@@ -7,138 +6,157 @@ using namespace Util;
 
 namespace
 {
-    static inline std::vector<RE::hkbClipGenerator *> g_pendingClips;
-    static inline std::vector<RE::hkbClipGenerator *> g_suppressedClips;
+    enum class EquipMode
+    {
+        Normal,      // play animation normally
+        Skip,        // playAnim=false + delayed SendEquipEvents
+        InstantAnim, // playAnim=true, fast-forward clip, suppress Generate
+    };
+    static inline EquipMode GetEquipMode(const RE::Character* a_this, bool a_playAnim)
+    {
+        if (a_this)
+        {
+            bool instantAnim = false;
+            a_this->GetGraphVariableBool("InstantEquipAnim", instantAnim);
+            if (instantAnim && a_playAnim)
+                return EquipMode::InstantAnim;
+
+            bool skipAnim = false;
+            a_this->GetGraphVariableBool("SkipEquipAnimation", skipAnim);
+            if (skipAnim && a_playAnim)
+                return EquipMode::Skip;
+        }
+        return EquipMode::Normal;
+    }
+
+    static inline std::vector<RE::hkbClipGenerator*> g_pendingClips;
+    static inline std::vector<RE::hkbClipGenerator*> g_suppressedClips;
 
     bool IsEquipClip(std::string_view nm)
     {
         return Util::String::iContains(nm, "Equip");
     }
 
-    RE::Actor *GetActorFromContext(const RE::hkbContext &a_context)
+    RE::Actor* GetActorFromContext(const RE::hkbContext& a_context)
     {
         if (!a_context.character)
             return nullptr;
 
-        const auto *graph = reinterpret_cast<const RE::BShkbAnimationGraph *>(
-            reinterpret_cast<const std::byte *>(a_context.character) - 0xC0);
+        const auto* graph = reinterpret_cast<const RE::BShkbAnimationGraph*>(
+            reinterpret_cast<const std::byte*>(a_context.character) - 0xC0);
 
         return graph->holder;
     }
-}
 
-// ---------------------------------------------------------------------------
-// Helpers shared by both paths
-// ---------------------------------------------------------------------------
-
-static bool CheckIsValidBoundObject(const RE::TESForm *a_object)
-{
-    if (!a_object)
-        return false;
-    if (a_object->IsMagicItem())
-        return true;
-    return a_object->As<RE::TESObjectWEAP>() != nullptr || a_object->As<RE::TESObjectARMO>() != nullptr;
-}
-
-// Sends the animation events that normally fire at the end of an equip animation.
-static void SendEquipEvents(RE::Actor *a_this,
-                            RE::TESForm const *a_lHandObject,
-                            RE::TESForm const *a_rHandObject)
-{
-    auto *tracker = AnimationEventTracker::GetSingleton();
-    if (!tracker)
-        return;
-
-    tracker->SendAnimationEvent(a_this, "weaponDraw");
-
-    if ((a_lHandObject && (a_lHandObject->IsWeapon() || a_lHandObject->IsArmor())) ||
-        (a_rHandObject && (a_rHandObject->IsWeapon() || a_rHandObject->IsArmor())))
+    static bool CheckIsValidBoundObject(const RE::TESForm* a_object)
     {
-        tracker->SendAnimationEvent(a_this, "WeapEquip_Out");
-        tracker->SendAnimationEvent(a_this, "WeapEquip_OutMoving");
+        if (!a_object)
+            return false;
+        if (a_object->IsMagicItem())
+            return true;
+        return a_object->As<RE::TESObjectWEAP>() != nullptr || a_object->As<RE::TESObjectARMO>() != nullptr;
+    }
+
+    static void SendEquipEvents(RE::ActorHandle a_actorHandle)
+    {
+        auto actor = a_actorHandle.get().get();
+        if (!actor || actor->IsDisabled() || actor->IsDead()) return;
+        auto const* rHandObj = actor->GetEquippedObject(false);
+        auto const* lHandObj = actor->GetEquippedObject(true);
+
+        using namespace ObjectUtil::Actor;
+
+        auto eventSource = GetAnimationEventSource(actor);
+        if (!eventSource) return;
+
+        RE::BSAnimationGraphEvent weaponDraw = {"weaponDraw", actor, ""};
+        eventSource->SendEvent(&weaponDraw);
+
+        if ((lHandObj && (lHandObj->IsWeapon() || lHandObj->IsArmor())) ||
+            (rHandObj && (rHandObj->IsWeapon() || rHandObj->IsArmor())))
+        {
+            RE::BSAnimationGraphEvent WeapEquip_Out       = {"WeapEquip_Out",       actor, ""};
+            RE::BSAnimationGraphEvent WeapEquip_OutMoving = {"WeapEquip_OutMoving", actor, ""};
+            eventSource->SendEvent(&WeapEquip_Out);
+            eventSource->SendEvent(&WeapEquip_OutMoving);
+        }
+    }
+    static void OnEquipAnimSkipped(RE::ActorHandle a_actorHandle)
+    {
+        auto actor = a_actorHandle.get().get();
+        if (!actor || actor->IsDisabled() || actor->IsDead()) return;
+
+        int delayMS = 33;
+        bool skip3D = false;
+        actor->GetGraphVariableInt("LoadBoundObjectDelay", delayMS);
+        actor->GetGraphVariableBool("Skip3DLoading", skip3D);
+        const int minDelayMS = static_cast<int>(std::ceil(*g_deltaTimeRealTime * 1069.f));
+        delayMS = std::max(delayMS, minDelayMS);
+        const float delay = static_cast<float>(delayMS) / 1000.f;
+
+        if (!skip3D) {
+            AsyncUtil::TaskManager::GetSingleton().AddDelayedTask(delay, [a_actorHandle]() {
+                SendEquipEvents(a_actorHandle);
+            });
+        }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Mode detection
-// ---------------------------------------------------------------------------
-
-EquipHook::EquipMode EquipHook::GetEquipMode(const RE::PlayerCharacter *a_this, bool a_playAnim)
+void CharacterHook::Update(RE::PlayerCharacter* a_this, const float a_delta)
 {
-    using enum EquipHook::EquipMode;
-    if (a_this)
-    {
-        bool instantAnim = false;
-        a_this->GetGraphVariableBool("InstantEquipAnim", instantAnim);
-        if (instantAnim && a_playAnim)
-            return InstantAnim;
-
-        bool skipAnim = false;
-        a_this->GetGraphVariableBool("SkipEquipAnimation", skipAnim);
-        if (skipAnim && a_playAnim)
-            return Skip;
-    }
-    return Normal;
+    AsyncUtil::TaskManager::GetSingleton().ProcessDelayedTasks();
+    _Update(a_this, a_delta);
 }
-
-// ---------------------------------------------------------------------------
-// Vtable hook: PlayerCharacter::OnEquipItem
-// ---------------------------------------------------------------------------
-
-void EquipHook::OnEquipItemPC(RE::PlayerCharacter *a_this, bool a_playAnim)
+void CharacterHook::CharacterOnItemEquipped(RE::Character* a_this, bool a_playAnim)
 {
     switch (GetEquipMode(a_this, a_playAnim))
     {
-    case EquipMode::Skip:
+    case EquipMode::Skip: {
+        _CharacterOnItemEquipped(a_this, false);
+        OnEquipAnimSkipped(a_this->GetHandle());
+        break;
+    }
+
+    case EquipMode::InstantAnim: {
+        _CharacterOnItemEquipped(a_this, a_playAnim);
+        break;
+    }
+
+    default:
+        _CharacterOnItemEquipped(a_this, a_playAnim);
+        break;
+    }
+}
+void CharacterHook::PlayerCharacterOnItemEquipped(RE::PlayerCharacter* a_this, bool a_playAnim)
+{
+    switch (GetEquipMode(a_this, a_playAnim))
     {
-        auto *tracker = AnimationEventTracker::GetSingleton();
-        tracker->Register();
-
-        auto const *rHandObj = a_this->GetEquippedObject(false);
-        auto const *lHandObj = a_this->GetEquippedObject(true);
-
-        int delay = 33;
-        bool skip3D = false;
-        a_this->GetGraphVariableInt("LoadBoundObjectDelay", delay);
-        a_this->GetGraphVariableBool("Skip3DLoading", skip3D);
-        if (delay < static_cast<int>(*g_deltaTimeRealTime * 1000.f))
-            delay = static_cast<int>(*g_deltaTimeRealTime * 1000.f);
-
-        _OnEquipItemPC(a_this, false);
-
-        if (!skip3D)
-        {
-            std::jthread([=]() {
-                std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-                SendEquipEvents(a_this, lHandObj, rHandObj); 
-            }).detach();
-        }
+    case EquipMode::Skip: {
+        _PlayerCharacterOnItemEquipped(a_this, false);
+        OnEquipAnimSkipped(a_this->GetHandle());
         break;
     }
 
     case EquipMode::InstantAnim:
     {
-        _OnEquipItemPC(a_this, a_playAnim);
+        _PlayerCharacterOnItemEquipped(a_this, a_playAnim);
         break;
     }
 
     default:
-        _OnEquipItemPC(a_this, a_playAnim);
+        _PlayerCharacterOnItemEquipped(a_this, a_playAnim);
         break;
     }
 }
 
-// ---------------------------------------------------------------------------
-// Vtable hooks: hkbClipGenerator
-// ---------------------------------------------------------------------------
-void EquipHook::Activate_Hook(RE::hkbClipGenerator *a_this, const RE::hkbContext &a_context)
+void hkbClipGeneratorHook::Activate(RE::hkbClipGenerator* a_this, const RE::hkbContext& a_context)
 {
     _Activate(a_this, a_context);
 
     if (!a_this)
         return;
 
-    auto const *player = RE::PlayerCharacter::GetSingleton();
+    auto const* player = RE::PlayerCharacter::GetSingleton();
     if (GetActorFromContext(a_context) != player)
         return;
 
@@ -152,12 +170,11 @@ void EquipHook::Activate_Hook(RE::hkbClipGenerator *a_this, const RE::hkbContext
 
     g_pendingClips.push_back(a_this);
 }
-
-void EquipHook::Update_Hook(RE::hkbClipGenerator *a_this, const RE::hkbContext &a_context, float a_timestep)
+void hkbClipGeneratorHook::Update(RE::hkbClipGenerator* a_this, const RE::hkbContext& a_context, float a_timestep)
 {
     if (a_this)
     {
-        for (auto const *clip : g_suppressedClips)
+        for (auto const* clip : g_suppressedClips)
         {
             if (clip == a_this)
             {
@@ -194,8 +211,7 @@ void EquipHook::Update_Hook(RE::hkbClipGenerator *a_this, const RE::hkbContext &
 
     _Update(a_this, a_context, a_timestep);
 }
-
-void EquipHook::Deactivate_Hook(RE::hkbClipGenerator *a_this, const RE::hkbContext &a_context)
+void hkbClipGeneratorHook::Deactivate(RE::hkbClipGenerator* a_this, const RE::hkbContext& a_context)
 {
     if (auto it = std::ranges::find(g_pendingClips, a_this); it != g_pendingClips.end())
         g_pendingClips.erase(it);
@@ -211,8 +227,7 @@ void EquipHook::Deactivate_Hook(RE::hkbClipGenerator *a_this, const RE::hkbConte
 
     _Deactivate(a_this, a_context);
 }
-
-void EquipHook::ResetState()
+void hkbClipGeneratorHook::ResetState()
 {
     g_pendingClips.clear();
     g_suppressedClips.clear();
